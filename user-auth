@@ -1,0 +1,101 @@
+require("dotenv").config()
+const express = require("express")
+const mongoose = require("mongoose")
+const bcrypt = require("bcrypt")
+const jwt = require("jsonwebtoken")
+const speakeasy = require("speakeasy")
+const crypto = require("crypto")
+
+const app = express()
+app.use(express.json())
+
+mongoose.connect(process.env.MONGO_URI || "mongodb://127.0.0.1/authdb")
+
+const UserSchema = new mongoose.Schema({
+  email: { type: String, unique: true },
+  password: String,
+  role: { type: String, default: "user" },
+  mfaEnabled: { type: Boolean, default: false },
+  mfaSecret: String,
+  resetToken: String,
+  resetTokenExp: Date
+})
+const User = mongoose.model("User", UserSchema)
+
+const auth = (req, res, next) => {
+  const token = req.headers.authorization?.split(" ")[1]
+  if (!token) return res.status(401).json({ msg: "No token" })
+  try {
+    req.user = jwt.verify(token, process.env.JWT_SECRET || "secret")
+    next()
+  } catch {
+    res.status(401).json({ msg: "Invalid token" })
+  }
+}
+
+const role = r => (req, res, next) =>
+  req.user.role === r ? next() : res.status(403).json({ msg: "Forbidden" })
+
+app.post("/register", async (req, res) => {
+  const hash = await bcrypt.hash(req.body.password, 12)
+  await User.create({ email: req.body.email, password: hash })
+  res.json({ msg: "Registered" })
+})
+
+app.post("/login", async (req, res) => {
+  const user = await User.findOne({ email: req.body.email })
+  if (!user || !(await bcrypt.compare(req.body.password, user.password)))
+    return res.status(401).json({ msg: "Invalid credentials" })
+
+  if (user.mfaEnabled) {
+    const ok = speakeasy.totp.verify({
+      secret: user.mfaSecret,
+      encoding: "base32",
+      token: req.body.mfa
+    })
+    if (!ok) return res.status(401).json({ msg: "Invalid MFA" })
+  }
+
+  const token = jwt.sign(
+    { id: user._id, role: user.role },
+    process.env.JWT_SECRET || "secret",
+    { expiresIn: "15m" }
+  )
+  res.json({ token })
+})
+
+app.post("/enable-mfa", auth, async (req, res) => {
+  const secret = speakeasy.generateSecret({ length: 20 })
+  await User.findByIdAndUpdate(req.user.id, {
+    mfaEnabled: true,
+    mfaSecret: secret.base32
+  })
+  res.json({ mfa_url: secret.otpauth_url })
+})
+
+app.post("/forgot-password", async (req, res) => {
+  const token = crypto.randomBytes(32).toString("hex")
+  await User.updateOne(
+    { email: req.body.email },
+    { resetToken: token, resetTokenExp: Date.now() + 3600000 }
+  )
+  res.json({ resetToken: token })
+})
+
+app.post("/reset-password", async (req, res) => {
+  const user = await User.findOne({
+    resetToken: req.body.token,
+    resetTokenExp: { $gt: Date.now() }
+  })
+  if (!user) return res.status(400).json({ msg: "Invalid token" })
+  user.password = await bcrypt.hash(req.body.password, 12)
+  user.resetToken = null
+  await user.save()
+  res.json({ msg: "Password updated" })
+})
+
+app.get("/admin", auth, role("admin"), (req, res) =>
+  res.json({ msg: "Admin access granted" })
+)
+
+app.listen(3000, () => console.log("Auth server running on port 3000"))
